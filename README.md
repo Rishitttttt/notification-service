@@ -1,101 +1,314 @@
-# Notification Service — Indiagold Backend Engineering Assignment
+# Notification Service
 
-A unified backend hub that receives a single notification payload and routes it to a user's
-Email, SMS, Push, and In-App channels — while strictly respecting each user's opt-in preferences,
-and auditing every dispatch attempt.
+A unified backend service that receives a single generic notification payload and routes it to a
+user's preferred channels — **Email, SMS, Push, and In-App** — while strictly respecting each
+user's opt-in preferences and recording every dispatch attempt to an auditable history table.
+
+Built as a central hub for outbound communications: one API in, correctly-formatted messages out
+across four channels, with per-user preference enforcement and full delivery auditing.
+
+---
+
+## Table of contents
+
+- [What it does](#what-it-does)
+- [Tech stack](#tech-stack)
+- [Structural approach](#structural-approach)
+- [Class diagram](#class-diagram)
+- [ER diagram](#er-diagram)
+- [Data model](#data-model)
+- [Build, run, and test](#build-run-and-test)
+- [API reference](#api-reference)
+- [cURL walkthrough](#curl-walkthrough)
+- [Testing](#testing)
+- [Design decisions & scope](#design-decisions--scope)
+
+---
+
+## What it does
+
+| Requirement | How it is met |
+|-------------|---------------|
+| **Unified API endpoint** | A single `POST /api/notifications` accepts a generic payload (`userId`, `title`, `body`, `channels`). |
+| **Request validation** | All required fields are validated up front; missing/invalid input returns `400` with per-field messages before any processing. |
+| **Multi-channel support** | Four channels — `EMAIL`, `SMS`, `PUSH`, `IN_APP` — each implemented behind a common `NotificationChannel` contract as a mock provider. |
+| **User preferences** | Every user has a one-to-one preference record with a per-channel opt-in flag. A channel the user opted out of is **skipped** even when the payload requests it. |
+| **Notification history** | Every attempt — success, failure, or preference-skip — is logged with recipient, channel, status, and timestamp for auditing. |
+
+---
 
 ## Tech stack
 
-- Java 21, Spring Boot 3.3 (Web, Data JPA, Validation)
-- H2 in-memory database (zero setup — resets on every restart, seeded with demo data)
-- Lombok
-- JUnit 5 + Mockito + Spring MockMvc for tests
-- Maven
+- **Java 21**, **Spring Boot 3.3** (Web, Data JPA, Bean Validation)
+- **H2** in-memory database — zero external setup, seeded with demo data on every boot
+- **Lombok** — boilerplate reduction
+- **JUnit 5 + Mockito + Spring MockMvc** — unit and web-layer tests
+- **Maven** — build & dependency management
 
-## Architecture
+---
+
+## Structural approach
+
+The service is organised in clean, single-responsibility layers. Each package has one job, and the
+dependency direction always points inward (controllers → services → repositories/channels):
 
 ```
 com.indiagold.notification
-├── controller/      REST endpoints (NotificationController, UserController)
-├── service/         business logic (NotificationService, UserService)
-├── channel/         NotificationChannel strategy interface + 4 mock providers
-├── entity/          JPA entities (User, UserPreference, NotificationLog)
-├── repository/      Spring Data JPA repositories
-├── dto/             request/response payloads (validation lives here)
-├── enums/           ChannelType, DeliveryStatus
-├── exception/       custom exceptions + @RestControllerAdvice global handler
-└── config/          DataSeeder (demo users on boot)
+├── controller/   REST endpoints — HTTP concerns only (NotificationController, UserController)
+├── service/      Business logic — routing + preference enforcement (NotificationService, UserService)
+├── channel/      Strategy interface + four mock channel providers
+├── entity/       JPA entities (User, UserPreference, NotificationLog)
+├── repository/   Spring Data JPA repositories
+├── dto/          Request/response payloads; validation annotations live here
+├── enums/        ChannelType, DeliveryStatus
+├── exception/    Custom exceptions + a global @RestControllerAdvice handler
+└── config/       DataSeeder — demo users created on startup
 ```
 
-**Routing flow (`NotificationService.dispatch`)**:
-1. Look up the user; 404 if not found.
-2. For each requested channel (deduplicated), check the user's `UserPreference`.
-   - Opted out → record `SKIPPED_PREFERENCE`, provider is never called.
-   - Opted in → call the matching `NotificationChannel.send(...)`.
-     - Provider succeeds → `SUCCESS`.
-     - Provider throws `NotificationDeliveryException` → `FAILED` (caught, does not fail the
-       whole request — other channels still get attempted).
-3. Every outcome (success/failed/skipped) is persisted to `notification_logs` in one batch.
-4. Response returns per-channel status so the caller can see exactly what happened.
+### The core routing flow — `NotificationService.dispatch(...)`
 
-**Why a strategy interface for channels?** `NotificationChannel` is implemented by four
-`@Component`s (`EmailChannelProvider`, `SmsChannelProvider`, `PushChannelProvider`,
-`InAppChannelProvider`). Spring injects all of them as a `List<NotificationChannel>`, and the
-service indexes them by `ChannelType` at startup. Adding a new channel is one new class — no
-routing code changes.
+1. **Resolve the user.** Look up by `userId`; a missing user yields a `404`.
+2. **Iterate the requested channels** (deduplicated, order preserved). For each channel:
+   - **Opted out?** → record `SKIPPED_PREFERENCE`; the provider is *never invoked*.
+   - **Opted in?** → invoke the matching `NotificationChannel.send(...)`:
+     - Provider returns normally → `SUCCESS`.
+     - Provider throws `NotificationDeliveryException` → `FAILED`. The exception is caught so a
+       single failing channel **does not** abort the others.
+3. **Audit everything.** All per-channel outcomes are written to `notification_logs` in one batch.
+4. **Respond** with a per-channel status breakdown so the caller sees exactly what happened.
 
-Diagrams: [Class Diagram](docs/CLASS_DIAGRAM.md) · [ER Diagram](docs/ER_DIAGRAM.md)
+### Why a strategy interface for channels
+
+`NotificationChannel` is a strategy contract implemented by four Spring `@Component`s
+(`EmailChannelProvider`, `SmsChannelProvider`, `PushChannelProvider`, `InAppChannelProvider`).
+Spring injects **all** of them into the service as a `List<NotificationChannel>`, which is indexed
+by `ChannelType` once at startup.
+
+The payoff: **adding a fifth channel (e.g. WhatsApp) is a single new class.** No `switch`
+statements to extend, no changes to the router, controller, or DTOs — the new provider is
+discovered automatically. This is the Open/Closed Principle applied to channel routing.
+
+---
+
+## Class diagram
+
+```mermaid
+classDiagram
+    class NotificationController {
+        -NotificationService notificationService
+        +send(NotificationRequest) NotificationResponse
+        +history(Long userId) List~NotificationHistoryItem~
+    }
+
+    class UserController {
+        -UserService userService
+        +create(UserRequest) UserResponse
+        +list() List~UserResponse~
+        +get(Long id) UserResponse
+        +updatePreferences(Long id, PreferenceUpdateRequest) UserResponse
+    }
+
+    class NotificationService {
+        -UserRepository userRepository
+        -NotificationLogRepository notificationLogRepository
+        -List~NotificationChannel~ channelProviders
+        -Map~ChannelType, NotificationChannel~ providersByType
+        +dispatch(NotificationRequest) NotificationResponse
+        +getHistory(Long userId) List~NotificationHistoryItem~
+        -isOptedIn(UserPreference, ChannelType) boolean
+    }
+
+    class UserService {
+        -UserRepository userRepository
+        +createUser(UserRequest) UserResponse
+        +listUsers() List~UserResponse~
+        +getUser(Long id) UserResponse
+        +updatePreferences(Long id, PreferenceUpdateRequest) UserResponse
+    }
+
+    class NotificationChannel {
+        <<interface>>
+        +getType() ChannelType
+        +send(User, String title, String body) void
+    }
+
+    class EmailChannelProvider
+    class SmsChannelProvider
+    class PushChannelProvider
+    class InAppChannelProvider
+
+    NotificationChannel <|.. EmailChannelProvider
+    NotificationChannel <|.. SmsChannelProvider
+    NotificationChannel <|.. PushChannelProvider
+    NotificationChannel <|.. InAppChannelProvider
+
+    class User {
+        -Long id
+        -String name
+        -String email
+        -String phone
+        -UserPreference preference
+        -LocalDateTime createdAt
+    }
+
+    class UserPreference {
+        -Long id
+        -User user
+        -boolean emailOptIn
+        -boolean smsOptIn
+        -boolean pushOptIn
+        -boolean inAppOptIn
+    }
+
+    class NotificationLog {
+        -Long id
+        -Long recipientId
+        -ChannelType channel
+        -DeliveryStatus status
+        -String title
+        -String body
+        -String failureReason
+        -LocalDateTime dispatchedAt
+    }
+
+    class ChannelType {
+        <<enumeration>>
+        EMAIL
+        SMS
+        PUSH
+        IN_APP
+    }
+
+    class DeliveryStatus {
+        <<enumeration>>
+        SUCCESS
+        FAILED
+        SKIPPED_PREFERENCE
+    }
+
+    NotificationController --> NotificationService
+    UserController --> UserService
+    NotificationService --> NotificationChannel : routes via
+    NotificationService --> User
+    NotificationService --> NotificationLog : writes
+    UserService --> User
+    User "1" --> "0..1" UserPreference : has
+    NotificationLog --> ChannelType
+    NotificationLog --> DeliveryStatus
+    UserPreference --> ChannelType : opts into
+```
+
+> Also available as a standalone file: [`docs/CLASS_DIAGRAM.md`](docs/CLASS_DIAGRAM.md)
+
+---
+
+## ER diagram
+
+```mermaid
+erDiagram
+    USERS ||--o| USER_PREFERENCES : has
+    USERS ||--o{ NOTIFICATION_LOGS : receives
+
+    USERS {
+        bigint id PK
+        varchar name
+        varchar email UK
+        varchar phone
+        timestamp created_at
+    }
+
+    USER_PREFERENCES {
+        bigint id PK
+        bigint user_id FK "unique, one-to-one"
+        boolean email_opt_in
+        boolean sms_opt_in
+        boolean push_opt_in
+        boolean in_app_opt_in
+    }
+
+    NOTIFICATION_LOGS {
+        bigint id PK
+        bigint recipient_id FK
+        varchar channel "EMAIL | SMS | PUSH | IN_APP"
+        varchar status "SUCCESS | FAILED | SKIPPED_PREFERENCE"
+        varchar title
+        varchar body
+        varchar failure_reason
+        timestamp dispatched_at
+    }
+```
+
+- `users` → `user_preferences` : **one-to-one** — a user has exactly one preference record,
+  created alongside the user at signup.
+- `users` → `notification_logs` : **one-to-many** — a user accumulates many audit rows, one per
+  channel per dispatch attempt.
+
+> Also available as a standalone file: [`docs/ER_DIAGRAM.md`](docs/ER_DIAGRAM.md)
+
+---
 
 ## Data model
 
-- **User** — profile (name, email, phone).
-- **UserPreference** — one-to-one with User; boolean opt-in flag per channel.
-- **NotificationLog** — one row per channel per dispatch attempt: recipient, channel, status
-  (`SUCCESS` / `FAILED` / `SKIPPED_PREFERENCE`), title, body, failure reason, timestamp.
+| Entity | Purpose |
+|--------|---------|
+| **User** | Basic profile — `name`, `email`, `phone`, `createdAt`. |
+| **UserPreference** | One-to-one with `User`. A boolean opt-in flag per channel (`emailOptIn`, `smsOptIn`, `pushOptIn`, `inAppOptIn`). This is the record the router consults on every dispatch. |
+| **NotificationLog** | The audit trail. One row per channel per dispatch attempt: `recipientId`, `channel`, `status`, `title`, `body`, `failureReason`, `dispatchedAt`. |
 
-## Seeded demo users
+### Seeded demo users
 
-The app seeds 4 users on startup (H2 is in-memory, so this runs fresh every time):
+H2 is in-memory, so the app seeds four users fresh on every startup:
 
-| id | name        | email                | phone           | email | sms   | push  | in-app |
-|----|-------------|-----------------------|-----------------|-------|-------|-------|--------|
-| 1  | Alice Sharma| alice@indiagold.co    | +91-9000000001  | ✅    | ✅    | ✅    | ✅     |
-| 2  | Bob Verma   | bob@indiagold.co      | +91-9000000002  | ✅    | ❌    | ✅    | ✅     |
-| 3  | Carol Iyer  | carol@indiagold.co    | +91-9000000003  | ✅    | ✅    | ❌    | ❌     |
-| 4  | Dave Singh  | dave@indiagold.co     | *(blank)*       | ✅    | ✅    | ✅    | ✅     |
+| id | name         | email                | phone           | email | sms | push | in-app |
+|----|--------------|----------------------|-----------------|:-----:|:---:|:----:|:------:|
+| 1  | Alice Sharma | alice@indiagold.co   | +91-9000000001  | ✅ | ✅ | ✅ | ✅ |
+| 2  | Bob Verma    | bob@indiagold.co     | +91-9000000002  | ✅ | ❌ | ✅ | ✅ |
+| 3  | Carol Iyer   | carol@indiagold.co   | +91-9000000003  | ✅ | ✅ | ❌ | ❌ |
+| 4  | Dave Singh   | dave@indiagold.co    | *(blank)*       | ✅ | ✅ | ✅ | ✅ |
 
-Bob demonstrates preference-skip on SMS. Dave has no phone number, so an SMS request for him
-demonstrates a genuine provider `FAILED` outcome (as opposed to a preference skip).
+- **Bob** demonstrates the preference-skip path (opted out of SMS).
+- **Dave** has no phone number, so requesting SMS for him demonstrates a genuine provider
+  `FAILED` outcome — distinct from a preference skip.
 
-## Build, run, test
+---
 
-Requires JDK 21 and Maven (a wrapper is not bundled; use system `mvn`).
+## Build, run, and test
+
+**Prerequisites:** JDK 21 and Maven on your `PATH`.
 
 ```bash
-# compile
+# 1. Compile
 mvn clean compile
 
-# run unit + web-layer tests
+# 2. Run the unit + web-layer tests
 mvn test
 
-# package the runnable jar
+# 3. Package the runnable jar
 mvn -DskipTests package
 
-# run it (defaults to port 8080; use --server.port to change if it's taken)
+# 4a. Run the packaged jar (defaults to port 8080)
 java -jar target/notification-service.jar
-# or, without packaging first:
+
+# 4b. …or run directly without packaging
 mvn spring-boot:run
+
+# If port 8080 is taken, pick another:
+java -jar target/notification-service.jar --server.port=8090
 ```
 
-The app boots with H2 in-memory — the console log will show `H2 console available at
-'/h2-console'` (JDBC URL `jdbc:h2:mem:notificationdb`, user `sa`, empty password) if you want to
-inspect tables directly.
+Once running, the startup log prints the H2 console location. Browse the live tables at
+`http://localhost:8080/h2-console` — JDBC URL `jdbc:h2:mem:notificationdb`, user `sa`, blank
+password.
+
+---
 
 ## API reference
 
-### `POST /api/notifications` — send a notification
+Base URL: `http://localhost:8080` (adjust the port if you overrode it).
 
-Request:
+### `POST /api/notifications` — send a notification (the core endpoint)
+
+**Request body:**
 ```json
 {
   "userId": 1,
@@ -105,103 +318,125 @@ Request:
 }
 ```
 
-All four fields are required (`userId`, `title`, `body`, non-empty `channels`) — missing fields
-return `400` with per-field messages. `channels` must be a subset of `EMAIL`, `SMS`, `PUSH`,
-`IN_APP`; requesting a channel a user opted out of does not error — it comes back as
-`SKIPPED_PREFERENCE` in the response, per spec.
+All four fields are required. `channels` must be a non-empty subset of
+`EMAIL`, `SMS`, `PUSH`, `IN_APP`. Requesting a channel the user opted out of is **not** an error —
+it returns as `SKIPPED_PREFERENCE`, per the specification.
 
-Response `200`:
+**Response `200`:**
 ```json
 {
   "userId": 1,
   "title": "Welcome",
   "results": [
-    {"channel": "EMAIL", "status": "SUCCESS", "reason": null},
-    {"channel": "SMS", "status": "SKIPPED_PREFERENCE", "reason": "User has opted out of SMS"}
+    { "channel": "EMAIL",  "status": "SUCCESS",             "reason": null },
+    { "channel": "SMS",    "status": "SKIPPED_PREFERENCE",  "reason": "User has opted out of SMS" }
   ]
 }
 ```
 
-### `GET /api/notifications/history/{userId}` — audit log for a user
+**Error responses:** `400` (validation) with per-field messages; `404` when the user does not exist.
 
-Returns every past dispatch attempt (success, failed, skipped) for that user, most recent first.
+### `GET /api/notifications/history/{userId}` — audit history
 
-### `GET /api/users` — list seeded users + their current preferences
+Returns every past dispatch attempt for the user (success, failed, skipped), most recent first.
 
-### `GET /api/users/{id}` — a single user + preferences
+### Supporting user endpoints
 
-### `POST /api/users` — create a new user (all channels default to opted-in)
+| Method | Path | Purpose |
+|--------|------|---------|
+| `GET`  | `/api/users` | List all users with their current preferences. |
+| `GET`  | `/api/users/{id}` | Fetch a single user + preferences. |
+| `POST` | `/api/users` | Create a user (all channels default to opted-in). |
+| `PUT`  | `/api/users/{id}/preferences` | Toggle opt-in flags (partial update — omit a field to leave it unchanged). |
+
+Create-user body:
 ```json
-{"name": "Eve", "email": "eve@indiagold.co", "phone": "+91-9000000005"}
+{ "name": "Eve", "email": "eve@indiagold.co", "phone": "+91-9000000005" }
+```
+Preference-update body:
+```json
+{ "smsOptIn": false }
 ```
 
-### `PUT /api/users/{id}/preferences` — toggle opt-in flags (partial update; omit fields to leave unchanged)
-```json
-{"smsOptIn": false}
-```
+---
 
 ## cURL walkthrough
 
 ```bash
 BASE=http://localhost:8080
 
-# see seeded users and their preferences
-curl -s $BASE/api/users | jq
+# See the seeded users and their preferences
+curl -s $BASE/api/users
 
-# Alice: opted into everything -> all SUCCESS
+# Alice — opted into everything -> all four channels SUCCESS
 curl -s -X POST $BASE/api/notifications \
   -H "Content-Type: application/json" \
-  -d '{"userId":1,"title":"Welcome","body":"Hello Alice","channels":["EMAIL","SMS","PUSH","IN_APP"]}' | jq
+  -d '{"userId":1,"title":"Welcome","body":"Hello Alice","channels":["EMAIL","SMS","PUSH","IN_APP"]}'
 
-# Bob: opted out of SMS -> EMAIL succeeds, SMS is SKIPPED_PREFERENCE even though it was requested
+# Bob — opted out of SMS -> EMAIL SUCCESS, SMS SKIPPED_PREFERENCE (even though requested)
 curl -s -X POST $BASE/api/notifications \
   -H "Content-Type: application/json" \
-  -d '{"userId":2,"title":"Offer","body":"50% off","channels":["EMAIL","SMS"]}' | jq
+  -d '{"userId":2,"title":"Offer","body":"50% off","channels":["EMAIL","SMS"]}'
 
-# Dave: opted into SMS but has no phone on file -> provider FAILED (not a preference skip)
+# Dave — opted into SMS but has no phone on file -> provider FAILED (not a preference skip)
 curl -s -X POST $BASE/api/notifications \
   -H "Content-Type: application/json" \
-  -d '{"userId":4,"title":"Alert","body":"Check now","channels":["SMS"]}' | jq
+  -d '{"userId":4,"title":"Alert","body":"Check now","channels":["SMS"]}'
 
-# missing required fields -> 400 with field-level messages
-curl -s -w "\n%{http_code}\n" -X POST $BASE/api/notifications \
+# Missing required fields -> 400 with field-level messages
+curl -s -X POST $BASE/api/notifications \
   -H "Content-Type: application/json" -d '{"title":"x"}'
 
-# unknown user -> 404
-curl -s -w "\n%{http_code}\n" -X POST $BASE/api/notifications \
+# Unknown user -> 404
+curl -s -X POST $BASE/api/notifications \
   -H "Content-Type: application/json" \
   -d '{"userId":999,"title":"x","body":"y","channels":["EMAIL"]}'
 
-# turn Bob's SMS back on, then re-send
-curl -s -X PUT $BASE/api/users/2/preferences -H "Content-Type: application/json" -d '{"smsOptIn":true}'
-curl -s -X POST $BASE/api/notifications -H "Content-Type: application/json" \
-  -d '{"userId":2,"title":"Offer","body":"50% off","channels":["SMS"]}' | jq
+# Turn Bob's SMS back on, then re-send -> now SUCCESS
+curl -s -X PUT $BASE/api/users/2/preferences \
+  -H "Content-Type: application/json" -d '{"smsOptIn":true}'
+curl -s -X POST $BASE/api/notifications \
+  -H "Content-Type: application/json" \
+  -d '{"userId":2,"title":"Offer","body":"50% off","channels":["SMS"]}'
 
-# audit history for Bob
-curl -s $BASE/api/notifications/history/2 | jq
+# Inspect Bob's audit history
+curl -s $BASE/api/notifications/history/2
 ```
 
-A Postman collection isn't included, but every request above maps 1:1 to a Postman request:
-method + URL + `Content-Type: application/json` header + raw JSON body.
+**Using Postman instead?** Every request above maps 1:1: set the method + URL, add header
+`Content-Type: application/json`, and paste the JSON into Body → raw → JSON.
+
+---
 
 ## Testing
 
-- `NotificationServiceTest` (Mockito, no Spring context) — the core assignment logic:
-  preference-skip suppresses the provider call, successful sends are logged `SUCCESS`, provider
-  exceptions are caught and logged `FAILED`, unknown users throw, duplicate channels in one
-  request are deduplicated.
-- `NotificationControllerTest` (`@WebMvcTest`) — validation returns `400`, missing user returns
-  `404`, a valid request returns `200` with per-channel results.
-- `NotificationServiceApplicationTests` — full context boot smoke test.
+Unit tests focus on the two pieces the assignment calls out — **routing** and **preference logic** —
+plus request validation at the web layer.
 
-Run everything: `mvn test`.
+| Test class | Scope | What it verifies |
+|------------|-------|------------------|
+| `NotificationServiceTest` | Mockito, no Spring context | Preference-skip suppresses the provider call; opted-in sends log `SUCCESS`; provider exceptions are caught and logged `FAILED`; unknown users throw; duplicate channels in one request are deduplicated. |
+| `NotificationControllerTest` | `@WebMvcTest` (MockMvc) | Missing fields → `400`; unknown user → `404`; a valid request → `200` with the per-channel result breakdown. |
+| `NotificationServiceApplicationTests` | Full context | Application context boots cleanly (smoke test). |
 
-## Notes on scope
+Run the whole suite:
+```bash
+mvn test
+```
 
-- Channel providers are mocks (they log to console) per the assignment brief — no real SMTP/SMS
-  gateway/FCM integration. Swapping a mock for a real provider only touches that one class.
-  `EmailChannelProvider`/`SmsChannelProvider` simulate a realistic failure mode (missing
-  email/phone on file) so the `FAILED` path in the audit log has real coverage.
-- H2 is in-memory by design for this assignment (instant setup, no external DB dependency) — the
-  schema is plain JPA so swapping to Postgres/MySQL is a `pom.xml` + `application.yml` change,
-  nothing in the code.
+---
+
+## Design decisions & scope
+
+- **Mock channel providers.** Per the brief, each provider simulates its dispatch (it logs the
+  message to the console) rather than integrating a real SMTP server / SMS gateway / FCM.
+  `EmailChannelProvider` and `SmsChannelProvider` additionally simulate a realistic failure mode
+  (no email / phone on file), so the `FAILED` branch of the audit log has genuine coverage.
+  Swapping a mock for a real integration touches only that one class.
+- **H2 in-memory by design.** Chosen for instant, dependency-free setup. Because the schema is
+  plain JPA, moving to Postgres/MySQL is a `pom.xml` + `application.yml` change — no code edits.
+- **One failing channel never blocks the rest.** Dispatch is best-effort per channel: a failure on
+  SMS still lets Email/Push/In-App proceed, and every outcome is independently audited.
+- **Preferences are enforced in the service, not the controller.** The API stays a thin transport
+  layer; all opt-in enforcement lives in one place (`NotificationService`), which keeps the rule
+  testable in isolation.
